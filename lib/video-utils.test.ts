@@ -14,6 +14,11 @@ import {
   computeVideoContextKey,
   extractTimestampCitations,
   calculateChunkPlan,
+  resolveUploadChunkSize,
+  computeNextUploadChunk,
+  parseGeminiUploadedFilePayload,
+  GEMINI_UPLOAD_CHUNK_GRANULARITY_BYTES,
+  DEFAULT_CHUNK_SIZE_BYTES,
   parseGeminiVideoDuration,
   normalizeSceneRange,
   safeParseJsonResponse,
@@ -239,4 +244,86 @@ test('parseGeminiVideoDuration, calculateChunkPlan, expiration helpers, and erro
   assert.ok(parsed.error?.includes('403'));
 
   assert.ok(formatAnalysisErrorMessage(new Error('VIDEO_EXPIRED: files/1')).includes('Renovar vídeo'));
+});
+
+test('resolveUploadChunkSize and computeNextUploadChunk strictly honor Google 8 MiB chunk granularity', () => {
+  const EIGHT_MIB = 8 * 1024 * 1024;
+  const SIXTEEN_MIB = 16 * 1024 * 1024;
+
+  assert.equal(GEMINI_UPLOAD_CHUNK_GRANULARITY_BYTES, EIGHT_MIB);
+  assert.equal(DEFAULT_CHUNK_SIZE_BYTES, SIXTEEN_MIB);
+
+  // Even if caller prefers 4 MiB, chunk size clamps up to at least 1 × granularity (8 MiB)
+  assert.equal(resolveUploadChunkSize(EIGHT_MIB, 4 * 1024 * 1024), EIGHT_MIB);
+  // 16 MiB stays 2 × 8 MiB
+  assert.equal(resolveUploadChunkSize(EIGHT_MIB, SIXTEEN_MIB), SIXTEEN_MIB);
+  // Non-multiple preferred size floors to the largest aligned multiple >= 1 × granularity
+  assert.equal(resolveUploadChunkSize(EIGHT_MIB, 20 * 1024 * 1024), SIXTEEN_MIB);
+
+  // Simulate Escenasm.mp4 exact size (696,281,274 bytes): every non-final chunk must be a multiple of 8 MiB
+  const escenasmSize = 696_281_274;
+  let offset = 0;
+  let chunkCount = 0;
+  while (offset < escenasmSize) {
+    const next = computeNextUploadChunk(offset, escenasmSize, SIXTEEN_MIB, EIGHT_MIB);
+    assert.ok(next);
+    assert.equal(next.start, offset);
+    if (!next.isFinal) {
+      assert.equal((next.end - next.start) % EIGHT_MIB, 0);
+    } else {
+      assert.equal(next.end, escenasmSize);
+    }
+    offset = next.end;
+    chunkCount++;
+  }
+  assert.equal(offset, escenasmSize);
+  assert.equal(chunkCount, Math.ceil(escenasmSize / SIXTEEN_MIB));
+
+  // Small file (< 8 MiB) finishes in one single finalize chunk
+  assert.deepEqual(computeNextUploadChunk(0, 3_500_000, SIXTEEN_MIB, EIGHT_MIB), {
+    start: 0,
+    end: 3_500_000,
+    isFinal: true,
+  });
+
+  // Resuming from a mid-chunk 8 MiB offset returned by X-Goog-Upload-Size-Received stays aligned
+  const resumed = computeNextUploadChunk(EIGHT_MIB, 30 * 1024 * 1024, SIXTEEN_MIB, EIGHT_MIB);
+  assert.deepEqual(resumed, {
+    start: EIGHT_MIB,
+    end: 24 * 1024 * 1024,
+    isFinal: false,
+  });
+  assert.equal((resumed!.end - resumed!.start) % EIGHT_MIB, 0);
+});
+
+test('parseGeminiUploadedFilePayload normalizes wrapped and flat File API responses', () => {
+  const parsed = parseGeminiUploadedFilePayload(
+    {
+      file: {
+        name: 'files/abc123',
+        displayName: 'Escenasm.mp4',
+        uri: 'https://generativelanguage.googleapis.com/v1beta/files/abc123',
+        mimeType: 'video/mp4',
+        sizeBytes: '696281274',
+        state: 'PROCESSING',
+        videoMetadata: { videoDuration: '412.4s' },
+        expirationTime: '2026-12-19T12:00:00Z',
+      },
+    },
+    { displayName: 'fallback.mp4', mimeType: 'video/mp4', sizeBytes: 100 }
+  );
+
+  assert.deepEqual(parsed, {
+    name: 'files/abc123',
+    displayName: 'Escenasm.mp4',
+    uri: 'https://generativelanguage.googleapis.com/v1beta/files/abc123',
+    mimeType: 'video/mp4',
+    sizeBytes: 696281274,
+    state: 'PROCESSING',
+    durationSeconds: 412,
+    createTime: undefined,
+    expirationTime: '2026-12-19T12:00:00Z',
+  });
+
+  assert.equal(parseGeminiUploadedFilePayload({}), null);
 });

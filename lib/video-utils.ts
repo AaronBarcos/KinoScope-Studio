@@ -1,5 +1,6 @@
 export const MAX_FILE_API_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB per-file limit for Gemini File API
-export const DEFAULT_CHUNK_SIZE_BYTES = 4 * 1024 * 1024; // 4 MiB = 16 × 256 KiB (Google resumable granularity) & under Vercel's 4.5 MB body limit
+export const GEMINI_UPLOAD_CHUNK_GRANULARITY_BYTES = 8 * 1024 * 1024; // 8 MiB required by Gemini File API resumable uploads
+export const DEFAULT_CHUNK_SIZE_BYTES = 16 * 1024 * 1024; // 16 MiB = 2 × 8 MiB granularity for direct browser-to-Gemini uploads
 
 export const SUPPORTED_VIDEO_MIME_TYPES = [
   'video/mp4',
@@ -863,6 +864,132 @@ export function formatByteSize(bytes: number): string {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+/**
+ * Ensures the resumable upload chunk size is always a positive integer multiple
+ * of Google's required chunk granularity (8 MiB by default for the Gemini File API).
+ */
+export function resolveUploadChunkSize(
+  granularityBytes?: number,
+  preferredChunkSize: number = DEFAULT_CHUNK_SIZE_BYTES
+): number {
+  const granularity =
+    typeof granularityBytes === 'number' &&
+    Number.isFinite(granularityBytes) &&
+    granularityBytes > 0
+      ? Math.floor(granularityBytes)
+      : GEMINI_UPLOAD_CHUNK_GRANULARITY_BYTES;
+
+  const target =
+    typeof preferredChunkSize === 'number' &&
+    Number.isFinite(preferredChunkSize) &&
+    preferredChunkSize > 0
+      ? Math.floor(preferredChunkSize)
+      : DEFAULT_CHUNK_SIZE_BYTES;
+
+  const multiplier = Math.max(1, Math.floor(target / granularity));
+  return granularity * multiplier;
+}
+
+/**
+ * Computes the next resumable chunk slice starting at `offset`.
+ * Every non-final chunk has length equal to a positive multiple of `granularityBytes`.
+ */
+export function computeNextUploadChunk(
+  offset: number,
+  totalSize: number,
+  chunkSize: number = DEFAULT_CHUNK_SIZE_BYTES,
+  granularityBytes: number = GEMINI_UPLOAD_CHUNK_GRANULARITY_BYTES
+): { start: number; end: number; isFinal: boolean } | null {
+  if (
+    !Number.isFinite(offset) ||
+    !Number.isFinite(totalSize) ||
+    offset < 0 ||
+    totalSize <= 0 ||
+    offset >= totalSize
+  ) {
+    return null;
+  }
+
+  const alignedChunkSize = resolveUploadChunkSize(granularityBytes, chunkSize);
+  const end = Math.min(offset + alignedChunkSize, totalSize);
+  return {
+    start: offset,
+    end,
+    isFinal: end >= totalSize,
+  };
+}
+
+export interface GeminiUploadedFileMetadata {
+  name: string;
+  displayName: string;
+  uri: string;
+  mimeType: string;
+  sizeBytes: number;
+  state: UploadedGeminiVideo['state'];
+  durationSeconds?: number;
+  createTime?: string;
+  expirationTime?: string;
+}
+
+/**
+ * Normalizes a finalized Gemini File API JSON response (either `{ file: {...} }` or flat)
+ * into the client metadata shape used by KinoScope Studio.
+ */
+export function parseGeminiUploadedFilePayload(
+  raw: unknown,
+  fallback?: { displayName?: string; mimeType?: string; sizeBytes?: number }
+): GeminiUploadedFileMetadata | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const container = raw as {
+    file?: Record<string, unknown>;
+  } & Record<string, unknown>;
+  const uploaded = (
+    container.file && typeof container.file === 'object'
+      ? container.file
+      : container
+  ) as Record<string, unknown>;
+
+  const name = typeof uploaded.name === 'string' ? uploaded.name.trim() : '';
+  if (!name) return null;
+
+  const rawState =
+    typeof uploaded.state === 'string' ? uploaded.state.toUpperCase() : '';
+  const state: UploadedGeminiVideo['state'] =
+    rawState === 'ACTIVE' || rawState === 'FAILED' || rawState === 'EXPIRED'
+      ? rawState
+      : 'PROCESSING';
+
+  const parsedSize = Number(uploaded.sizeBytes);
+  const sizeBytes =
+    Number.isFinite(parsedSize) && parsedSize > 0
+      ? parsedSize
+      : fallback?.sizeBytes || 0;
+
+  return {
+    name,
+    displayName:
+      (typeof uploaded.displayName === 'string' && uploaded.displayName.trim()) ||
+      fallback?.displayName ||
+      name,
+    uri: typeof uploaded.uri === 'string' ? uploaded.uri : '',
+    mimeType:
+      (typeof uploaded.mimeType === 'string' && uploaded.mimeType.trim()) ||
+      fallback?.mimeType ||
+      'video/mp4',
+    sizeBytes,
+    state,
+    durationSeconds: parseGeminiVideoDuration(
+      uploaded.videoMetadata as Record<string, unknown> | undefined
+    ),
+    createTime:
+      typeof uploaded.createTime === 'string' ? uploaded.createTime : undefined,
+    expirationTime:
+      typeof uploaded.expirationTime === 'string'
+        ? uploaded.expirationTime
+        : undefined,
+  };
 }
 
 /**

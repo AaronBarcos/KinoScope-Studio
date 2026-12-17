@@ -11,12 +11,16 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import {
-  calculateChunkPlan,
+  computeNextUploadChunk,
   DEFAULT_CHUNK_SIZE_BYTES,
   formatAnalysisErrorMessage,
   formatByteSize,
   formatFriendlyDuration,
+  GEMINI_UPLOAD_CHUNK_GRANULARITY_BYTES,
+  type GeminiUploadedFileMetadata,
+  parseGeminiUploadedFilePayload,
   probeLocalVideoMetadata,
+  resolveUploadChunkSize,
   safeParseJsonResponse,
   UploadedGeminiVideo,
   validateVideoFile,
@@ -47,7 +51,142 @@ type GeminiFileResponse = {
   expirationTime?: string;
 };
 
-const MAX_CHUNK_RETRIES = 3;
+const MAX_CHUNK_RETRIES = 4;
+const MAX_POLL_ATTEMPTS = 180;
+const MAX_CONSECUTIVE_POLL_ERRORS = 5;
+const CHUNK_TIMEOUT_MS = 180_000;
+
+interface DirectChunkResult {
+  status: number;
+  uploadStatus: string;
+  responseText: string;
+}
+
+function waitWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new Error('AbortError'));
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      reject(new Error('AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function uploadChunkDirectToGemini(params: {
+  uploadUrl: string;
+  blob: Blob;
+  offset: number;
+  isFinal: boolean;
+  signal: AbortSignal;
+  onProgress: (loadedBytes: number) => void;
+}): Promise<DirectChunkResult> {
+  return new Promise((resolve, reject) => {
+    if (params.signal.aborted) {
+      reject(new Error('AbortError'));
+      return;
+    }
+
+    const xhr = new XMLHttpRequest();
+    const onAbort = () => {
+      xhr.abort();
+    };
+    const cleanup = () => {
+      params.signal.removeEventListener('abort', onAbort);
+    };
+
+    params.signal.addEventListener('abort', onAbort, { once: true });
+
+    xhr.open('POST', params.uploadUrl, true);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.setRequestHeader('X-Goog-Upload-Offset', String(params.offset));
+    xhr.setRequestHeader(
+      'X-Goog-Upload-Command',
+      params.isFinal ? 'upload, finalize' : 'upload'
+    );
+
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) {
+        params.onProgress(event.loaded);
+      }
+    };
+
+    xhr.onload = () => {
+      cleanup();
+      resolve({
+        status: xhr.status,
+        uploadStatus:
+          xhr.getResponseHeader('x-goog-upload-status')?.toLowerCase() || '',
+        responseText: xhr.responseText || '',
+      });
+    };
+
+    xhr.onerror = () => {
+      cleanup();
+      reject(
+        new Error(
+          'Se perdió la conexión durante la transferencia directa a Gemini.'
+        )
+      );
+    };
+
+    xhr.onabort = () => {
+      cleanup();
+      reject(new Error('AbortError'));
+    };
+
+    xhr.ontimeout = () => {
+      cleanup();
+      reject(new Error('Tiempo de espera agotado al enviar un bloque a Gemini.'));
+    };
+
+    xhr.timeout = CHUNK_TIMEOUT_MS;
+    xhr.send(params.blob);
+  });
+}
+
+async function queryGeminiUploadStatus(
+  uploadUrl: string,
+  signal: AbortSignal
+): Promise<{
+  ok: boolean;
+  status: number;
+  uploadStatus: string;
+  receivedBytes: number | null;
+  bodyText: string;
+}> {
+  const res = await fetch(uploadUrl, {
+    method: 'POST',
+    headers: {
+      'X-Goog-Upload-Command': 'query',
+    },
+    signal,
+  });
+  const uploadStatus =
+    res.headers.get('x-goog-upload-status')?.toLowerCase() || '';
+  const rawReceived = res.headers.get('x-goog-upload-size-received');
+  const parsedReceived =
+    rawReceived !== null && rawReceived !== '' ? Number(rawReceived) : NaN;
+  const bodyText = await res.text().catch(() => '');
+
+  return {
+    ok: res.ok,
+    status: res.status,
+    uploadStatus,
+    receivedBytes:
+      Number.isFinite(parsedReceived) && parsedReceived >= 0
+        ? parsedReceived
+        : null,
+    bodyText,
+  };
+}
 
 export function FileUploadModal({
   isOpen,
@@ -156,29 +295,43 @@ export function FileUploadModal({
     fileName: string,
     signal: AbortSignal
   ): Promise<GeminiFileResponse> => {
-    for (let attempt = 0; attempt < 120; attempt++) {
+    let consecutiveErrors = 0;
+
+    for (let attempt = 0; attempt < MAX_POLL_ATTEMPTS; attempt++) {
       if (signal.aborted) throw new Error('AbortError');
-      const res = await fetch(
-        `/api/files/status?name=${encodeURIComponent(fileName)}`,
-        { signal }
-      );
-      const parsed = await safeParseJsonResponse<{ file?: GeminiFileResponse }>(
-        res,
-        'Estado del vídeo'
-      );
-      if (!parsed.ok || !parsed.data?.file) {
-        throw new Error(
-          parsed.error || 'No se pudo comprobar el estado del vídeo.'
+      try {
+        const res = await fetch(
+          `/api/files/status?name=${encodeURIComponent(fileName)}`,
+          { signal }
         );
+        const parsed = await safeParseJsonResponse<{
+          file?: GeminiFileResponse;
+        }>(res, 'Estado del vídeo');
+        if (!parsed.ok || !parsed.data?.file) {
+          throw new Error(
+            parsed.error || 'No se pudo comprobar el estado del vídeo.'
+          );
+        }
+        consecutiveErrors = 0;
+        const file = parsed.data.file;
+        if (file.state === 'ACTIVE') return file;
+        if (file.state === 'FAILED' || file.state === 'EXPIRED') {
+          throw new Error(
+            'Gemini no ha podido procesar este vídeo. Prueba a exportarlo en MP4 (H.264) e inténtalo de nuevo.'
+          );
+        }
+      } catch (pollErr: unknown) {
+        if (signal.aborted) throw new Error('AbortError');
+        const msg = pollErr instanceof Error ? pollErr.message : String(pollErr);
+        if (msg.includes('no ha podido procesar este vídeo')) {
+          throw pollErr;
+        }
+        consecutiveErrors++;
+        if (consecutiveErrors >= MAX_CONSECUTIVE_POLL_ERRORS) {
+          throw pollErr;
+        }
       }
-      const file = parsed.data.file;
-      if (file.state === 'ACTIVE') return file;
-      if (file.state === 'FAILED' || file.state === 'EXPIRED') {
-        throw new Error(
-          'Gemini no ha podido procesar este vídeo. Prueba a exportarlo en MP4 (H.264) e inténtalo de nuevo.'
-        );
-      }
-      await new Promise((r) => setTimeout(r, 2500));
+      await waitWithAbort(2500, signal);
     }
     throw new Error(
       'El vídeo está tardando demasiado en prepararse. Inténtalo de nuevo en unos minutos.'
@@ -211,7 +364,8 @@ export function FileUploadModal({
       const mimeType =
         check.normalizedMimeType || selectedFile.type || 'video/mp4';
 
-      // 1. Start stateless resumable upload session with Google
+      // 1. Start stateless resumable upload session on server (keeps GEMINI_API_KEY private
+      //    and forwards browser Origin so Google enables direct CORS uploads).
       const startRes = await fetch('/api/files/upload?action=start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -225,6 +379,7 @@ export function FileUploadModal({
       const startParsed = await safeParseJsonResponse<{
         uploadUrl?: string;
         uploadToken?: string;
+        chunkGranularity?: number;
         error?: string;
       }>(startRes, 'Inicio de subida');
 
@@ -238,76 +393,178 @@ export function FileUploadModal({
         );
       }
 
-      const { uploadUrl, uploadToken } = startParsed.data;
+      const { uploadUrl, uploadToken, chunkGranularity } = startParsed.data;
       activeSessionRef.current = { uploadUrl, uploadToken };
 
-      // 2. Stream 4 MiB chunks directly to Google through stateless Vercel proxy with retries
-      const chunks = calculateChunkPlan(
-        selectedFile.size,
+      const granularity =
+        typeof chunkGranularity === 'number' &&
+        Number.isFinite(chunkGranularity) &&
+        chunkGranularity > 0
+          ? Math.floor(chunkGranularity)
+          : GEMINI_UPLOAD_CHUNK_GRANULARITY_BYTES;
+      const chunkSize = resolveUploadChunkSize(
+        granularity,
         DEFAULT_CHUNK_SIZE_BYTES
       );
-      let geminiFile: GeminiFileResponse | null = null;
 
-      setStatusMessage('Subiendo tu cortometraje a Gemini…');
+      // 2. Upload directly from browser -> Gemini File API in >= 8 MiB aligned chunks (16 MiB default)
+      //    with live XHR progress and Scotty `query` offset recovery on transient failures.
+      let geminiFile: GeminiUploadedFileMetadata | GeminiFileResponse | null = null;
+      let offset = 0;
+      let consecutiveFailures = 0;
 
-      for (let i = 0; i < chunks.length; i++) {
-        const chunk = chunks[i];
-        const isFinal = i === chunks.length - 1;
+      setStatusMessage('Subiendo tu cortometraje directamente a Gemini…');
+
+      while (offset < selectedFile.size && !geminiFile) {
+        if (controller.signal.aborted) throw new Error('AbortError');
+
+        const chunk = computeNextUploadChunk(
+          offset,
+          selectedFile.size,
+          chunkSize,
+          granularity
+        );
+        if (!chunk) break;
+
         const slice = selectedFile.slice(chunk.start, chunk.end);
 
-        let chunkSuccess = false;
-        let lastErr: Error | null = null;
-
-        for (let attempt = 0; attempt < MAX_CHUNK_RETRIES; attempt++) {
-          if (controller.signal.aborted) throw new Error('AbortError');
-          try {
-            const res = await fetch('/api/files/upload?action=chunk', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/octet-stream',
-                'x-upload-url': uploadUrl,
-                'x-upload-token': uploadToken,
-                'x-upload-offset': String(chunk.start),
-                'x-upload-final': isFinal ? 'true' : 'false',
-              },
-              body: slice,
-              signal: controller.signal,
-            });
-            const parsed = await safeParseJsonResponse<{
-              ok?: boolean;
-              file?: GeminiFileResponse;
-              error?: string;
-            }>(res, 'Transferencia');
-            if (!parsed.ok) {
-              throw new Error(parsed.error || 'Se interrumpió la subida.');
-            }
-            if (isFinal && parsed.data?.file) {
-              geminiFile = parsed.data.file;
-            }
-            chunkSuccess = true;
-            break;
-          } catch (chunkErr: unknown) {
-            if (controller.signal.aborted) throw chunkErr;
-            lastErr =
-              chunkErr instanceof Error
-                ? chunkErr
-                : new Error(String(chunkErr));
-            if (attempt < MAX_CHUNK_RETRIES - 1) {
-              setStatusMessage(
-                `Reintentando bloque ${i + 1}/${chunks.length}…`
+        try {
+          const result = await uploadChunkDirectToGemini({
+            uploadUrl,
+            blob: slice,
+            offset: chunk.start,
+            isFinal: chunk.isFinal,
+            signal: controller.signal,
+            onProgress: (loadedBytes) => {
+              const transferred = Math.min(chunk.end, chunk.start + loadedBytes);
+              setUploadedBytes(transferred);
+              setProgressPct(
+                Math.max(
+                  1,
+                  Math.min(89, Math.round((transferred / selectedFile.size) * 89))
+                )
               );
-              await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+            },
+          });
+
+          if (result.status < 200 || result.status >= 300) {
+            const detail = result.responseText.trim().slice(0, 160);
+            const err = new Error(
+              `Error al transferir un bloque a Gemini (HTTP ${result.status}${detail ? `: ${detail}` : ''}).`
+            );
+            (err as Error & { status?: number }).status = result.status;
+            throw err;
+          }
+
+          if (chunk.isFinal) {
+            let parsedJson: unknown = null;
+            try {
+              parsedJson = JSON.parse(result.responseText);
+            } catch {
+              parsedJson = null;
             }
+            const normalized = parseGeminiUploadedFilePayload(parsedJson, {
+              displayName,
+              mimeType,
+              sizeBytes: selectedFile.size,
+            });
+            if (!normalized) {
+              throw new Error(
+                'Gemini completó la transferencia pero no devolvió metadatos del archivo.'
+              );
+            }
+            geminiFile = normalized;
+          }
+
+          offset = chunk.end;
+          consecutiveFailures = 0;
+          setUploadedBytes(offset);
+          setProgressPct(
+            Math.max(
+              1,
+              Math.min(90, Math.round((offset / selectedFile.size) * 90))
+            )
+          );
+          setStatusMessage('Subiendo tu cortometraje directamente a Gemini…');
+        } catch (chunkErr: unknown) {
+          if (controller.signal.aborted) throw chunkErr;
+
+          const errStatus = (chunkErr as { status?: number } | null)?.status;
+          if (errStatus === 404 || errStatus === 410) {
+            throw new Error(
+              'La sesión de subida expiró en Gemini. Vuelve a iniciar la subida.'
+            );
+          }
+
+          consecutiveFailures++;
+          if (consecutiveFailures >= MAX_CHUNK_RETRIES) {
+            throw chunkErr;
+          }
+
+          setStatusMessage(
+            `Reconectando y verificando progreso… (${consecutiveFailures}/${MAX_CHUNK_RETRIES - 1})`
+          );
+          await waitWithAbort(1000 * consecutiveFailures, controller.signal);
+
+          // Query Google's resumable session so retries resume from the exact committed byte offset
+          try {
+            const q = await queryGeminiUploadStatus(uploadUrl, controller.signal);
+            if (
+              q.status === 404 ||
+              q.status === 410 ||
+              q.uploadStatus === 'cancelled'
+            ) {
+              throw new Error(
+                'La sesión de subida expiró en Gemini. Vuelve a iniciar la subida.'
+              );
+            }
+            if (q.uploadStatus === 'final') {
+              let parsedFinal: unknown = null;
+              try {
+                parsedFinal = JSON.parse(q.bodyText);
+              } catch {
+                parsedFinal = null;
+              }
+              const recovered = parseGeminiUploadedFilePayload(parsedFinal, {
+                displayName,
+                mimeType,
+                sizeBytes: selectedFile.size,
+              });
+              if (recovered) {
+                geminiFile = recovered;
+                offset = selectedFile.size;
+                setUploadedBytes(selectedFile.size);
+                setProgressPct(90);
+                break;
+              }
+            }
+            if (
+              q.ok &&
+              q.uploadStatus === 'active' &&
+              q.receivedBytes !== null &&
+              q.receivedBytes > offset
+            ) {
+              offset = q.receivedBytes;
+              consecutiveFailures = 0;
+              setUploadedBytes(offset);
+              setProgressPct(
+                Math.max(
+                  1,
+                  Math.min(90, Math.round((offset / selectedFile.size) * 90))
+                )
+              );
+            }
+          } catch (queryErr: unknown) {
+            if (controller.signal.aborted) throw queryErr;
+            if (
+              queryErr instanceof Error &&
+              queryErr.message.includes('sesión de subida expiró')
+            ) {
+              throw queryErr;
+            }
+            // If query itself hit a transient blip, retry current offset on next iteration
           }
         }
-
-        if (!chunkSuccess) {
-          throw lastErr || new Error('No se pudo completar la transferencia.');
-        }
-
-        setUploadedBytes(chunk.end);
-        setProgressPct(Math.round((chunk.end / selectedFile.size) * 88));
-        setStatusMessage('Subiendo tu cortometraje a Gemini…');
       }
 
       activeSessionRef.current = null;
