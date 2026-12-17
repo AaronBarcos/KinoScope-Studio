@@ -1,20 +1,34 @@
 'use client';
 
 /**
- * All app data lives in the browser's localStorage:
- *  - the list of uploaded videos (metadata only — the video itself lives in the Gemini File API for 48 h)
- *  - independent chats and their questions & answers for every video
- *  - the AI scene breakdowns
+ * Persistent browser storage for KinoScope Studio:
+ *  - uploaded videos metadata (videos live in Gemini File API for 48 h)
+ *  - independent chats (including server-side interaction IDs for Gemini 4 stateful caching)
+ *  - AI scene breakdowns with real color palettes & director notes
+ *  - optional project briefs (genre, cut stage, director intent, script text)
  */
 
-import type { AnalysisQueryRecord, AnalysisSettings, UploadedGeminiVideo, VideoChat, VideoChatState, VideoSceneItem } from './video-utils';
-import { DEFAULT_ANALYSIS_SETTINGS, validateAnalysisSettings } from './video-utils.ts';
+import type {
+  AnalysisQueryRecord,
+  AnalysisSettings,
+  ProjectBrief,
+  UploadedGeminiVideo,
+  VideoChat,
+  VideoChatState,
+  VideoSceneItem,
+} from './video-utils.ts';
+import {
+  DEFAULT_ANALYSIS_SETTINGS,
+  validateAnalysisSettings,
+} from './video-utils.ts';
 
 const LOCAL_VIDEOS_KEY = 'kinoscope_saved_videos_v1';
 const LOCAL_ANALYSES_KEY = 'kinoscope_saved_analyses_v1';
 const LOCAL_CHATS_KEY = 'kinoscope_saved_chats_v2';
 const LOCAL_BREAKDOWNS_KEY = 'kinoscope_saved_breakdowns_v1';
-const LOCAL_SETTINGS_KEY = 'kinoscope_analysis_settings_v1';
+const LOCAL_SETTINGS_KEY = 'kinoscope_analysis_settings_v2';
+const LEGACY_SETTINGS_KEY = 'kinoscope_analysis_settings_v1';
+const LOCAL_BRIEFS_KEY = 'kinoscope_project_briefs_v1';
 
 const MAX_SCENES_COUNT = 50;
 
@@ -39,9 +53,13 @@ function writeJson(key: string, value: unknown): void {
 }
 
 export function loadAnalysisSettings(): AnalysisSettings {
-  const parsed = readJson<unknown>(LOCAL_SETTINGS_KEY, null);
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return DEFAULT_ANALYSIS_SETTINGS;
-  const result = validateAnalysisSettings(parsed);
+  const parsed =
+    readJson<unknown>(LOCAL_SETTINGS_KEY, null) ??
+    readJson<unknown>(LEGACY_SETTINGS_KEY, null);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return DEFAULT_ANALYSIS_SETTINGS;
+  }
+  const result = validateAnalysisSettings(parsed as Record<string, unknown>);
   return result.valid ? result.settings : DEFAULT_ANALYSIS_SETTINGS;
 }
 
@@ -110,18 +128,34 @@ export function getChatAnalyses(
 export function loadChatStateFromLocalStorage(): VideoChatState {
   const saved = readJson<VideoChatState | null>(LOCAL_CHATS_KEY, null);
   const chats = Array.isArray(saved?.chats)
-    ? saved.chats.filter((chat) => chat && typeof chat.id === 'string' &&
-      typeof chat.videoId === 'string' && typeof chat.title === 'string' &&
-      typeof chat.createdAt === 'string')
+    ? saved.chats.filter(
+        (chat) =>
+          chat &&
+          typeof chat.id === 'string' &&
+          typeof chat.videoId === 'string' &&
+          typeof chat.title === 'string' &&
+          typeof chat.createdAt === 'string'
+      )
     : [];
   const rawAnalyses = Array.isArray(saved?.analyses)
     ? saved.analyses
     : loadAnalysesFromLocalStorage();
   const analyses = rawAnalyses
-    .filter((item) => item && typeof item.id === 'string' &&
-      typeof item.videoId === 'string' && typeof item.prompt === 'string' &&
-      typeof item.answer === 'string')
-    .map((item) => ({ ...item, chatId: item.chatId || `chat_legacy_${item.videoId}` }));
+    .filter(
+      (item) =>
+        item &&
+        typeof item.id === 'string' &&
+        typeof item.videoId === 'string' &&
+        typeof item.prompt === 'string' &&
+        typeof item.answer === 'string'
+    )
+    .map((item) => ({
+      ...item,
+      chatId: item.chatId || `chat_legacy_${item.videoId}`,
+      thinkingLevel: (typeof item.thinkingLevel === 'string'
+        ? item.thinkingLevel.toLowerCase()
+        : 'high') as AnalysisQueryRecord['thinkingLevel'],
+    }));
 
   // Preserve the old per-video history as one chat, matching by ID rather than title.
   for (const item of [...analyses].reverse()) {
@@ -137,7 +171,6 @@ export function loadChatStateFromLocalStorage(): VideoChatState {
 }
 
 export function saveChatStateToLocalStorage(state: VideoChatState): void {
-  // Persist sessions and messages together so reloads cannot separate them.
   writeJson(LOCAL_CHATS_KEY, state);
 }
 
@@ -155,4 +188,109 @@ export function saveBreakdownsMapToLocalStorage(
     bounded[videoId] = scenes.slice(0, MAX_SCENES_COUNT);
   }
   writeJson(LOCAL_BREAKDOWNS_KEY, bounded);
+}
+
+export function loadProjectBriefsMap(): Record<string, ProjectBrief> {
+  const parsed = readJson<unknown>(LOCAL_BRIEFS_KEY, {});
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+  return parsed as Record<string, ProjectBrief>;
+}
+
+export function saveProjectBriefsMap(map: Record<string, ProjectBrief>): void {
+  // Strip large binary PDF base64 before storing in localStorage so quota isn't exceeded.
+  const serializable: Record<string, ProjectBrief> = {};
+  for (const [videoId, brief] of Object.entries(map)) {
+    if (!brief) continue;
+    serializable[videoId] = {
+      genre: brief.genre,
+      cutStage: brief.cutStage,
+      directorIntent: brief.directorIntent,
+      scriptFileName: brief.scriptPdfBase64 ? undefined : brief.scriptFileName,
+      scriptText: brief.scriptText?.slice(0, 25_000),
+    };
+  }
+  writeJson(LOCAL_BRIEFS_KEY, serializable);
+}
+
+/**
+ * Rebinds an expired video project to a freshly uploaded Gemini File API resource
+ * while preserving the stable `videoId`, chats, breakdown, and project brief.
+ * Resets cached interaction IDs on that video's chats so the next turn binds the new URI.
+ */
+export function rebindExpiredVideoInState(params: {
+  targetVideoId: string;
+  replacement: UploadedGeminiVideo;
+  videos: UploadedGeminiVideo[];
+  chatState: VideoChatState;
+}): { videos: UploadedGeminiVideo[]; chatState: VideoChatState } {
+  const { targetVideoId, replacement, videos, chatState } = params;
+
+  const updatedVideos = videos
+    .filter((v) => v.id === targetVideoId || v.name !== replacement.name)
+    .map((v) =>
+      v.id === targetVideoId
+        ? {
+            ...v,
+            name: replacement.name,
+            uri: replacement.uri,
+            mimeType: replacement.mimeType,
+            sizeBytes: replacement.sizeBytes,
+            state: 'ACTIVE' as const,
+            durationSeconds: replacement.durationSeconds || v.durationSeconds,
+            aspectRatio: replacement.aspectRatio || v.aspectRatio,
+            localObjectUrl: replacement.localObjectUrl || v.localObjectUrl,
+            expirationTime: replacement.expirationTime,
+          }
+        : v
+    );
+
+  const updatedChats = chatState.chats.map((chat) =>
+    chat.videoId === targetVideoId
+      ? {
+          ...chat,
+          lastInteractionId: undefined,
+          lastVideoContextKey: undefined,
+        }
+      : chat
+  );
+
+  return {
+    videos: updatedVideos,
+    chatState: { ...chatState, chats: updatedChats },
+  };
+}
+
+/**
+ * Removes all orphaned chats, analyses, breakdowns, and project briefs for a deleted video.
+ */
+export function purgeVideoDataFromState(params: {
+  videoId: string;
+  videoName?: string;
+  chatState: VideoChatState;
+  breakdowns: Record<string, VideoSceneItem[]>;
+  briefs: Record<string, ProjectBrief>;
+}): {
+  chatState: VideoChatState;
+  breakdowns: Record<string, VideoSceneItem[]>;
+  briefs: Record<string, ProjectBrief>;
+} {
+  const { videoId, videoName, chatState, breakdowns, briefs } = params;
+
+  const nextChatState: VideoChatState = {
+    chats: chatState.chats.filter((c) => c.videoId !== videoId),
+    analyses: chatState.analyses.filter((a) => a.videoId !== videoId),
+  };
+
+  const nextBreakdowns = { ...breakdowns };
+  delete nextBreakdowns[videoId];
+  if (videoName) delete nextBreakdowns[videoName];
+
+  const nextBriefs = { ...briefs };
+  delete nextBriefs[videoId];
+
+  return {
+    chatState: nextChatState,
+    breakdowns: nextBreakdowns,
+    briefs: nextBriefs,
+  };
 }

@@ -1,0 +1,19 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "fluid": true,
+  "functions": {
+    "app/api/analyze/route.ts": {
+      "maxDuration": 300,
+      "supportsCancellation": true
+    },
+    "app/api/analyze/breakdown/route.ts": {
+      "maxDuration": 300
+    },
+    "app/api/files/upload/route.ts": {
+      "maxDuration": 60
+    },
+    "app/api/files/status/route.ts": {
+      "maxDuration": 60
+    }
+  }
+}

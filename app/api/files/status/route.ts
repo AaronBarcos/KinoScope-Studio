@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getGeminiServerClient } from '@/lib/gemini-server';
 import { parseGeminiVideoDuration } from '@/lib/video-utils';
 
-export const runtime = 'nodejs';
+export const maxDuration = 60;
 
 type GeminiFileLike = {
   name?: string;
@@ -19,7 +19,7 @@ type GeminiFileLike = {
 function toClientFile(f: GeminiFileLike) {
   return {
     name: f.name || '',
-    displayName: f.displayName || f.name || 'Vídeo',
+    displayName: f.displayName || f.name || 'Cortometraje',
     uri: f.uri || '',
     mimeType: f.mimeType || 'video/mp4',
     sizeBytes: Number(f.sizeBytes || 0),
@@ -33,8 +33,8 @@ function toClientFile(f: GeminiFileLike) {
 }
 
 /**
- * GET ?name=files/abc → status of one video in the Gemini File API.
- * GET (no params)      → list of every video currently stored in the Gemini File API.
+ * GET ?name=files/abc -> status of one video in the Gemini File API.
+ * GET (no params)     -> list of every video currently stored in the Gemini File API.
  */
 export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
@@ -66,6 +66,7 @@ export async function GET(req: NextRequest) {
     }
     return NextResponse.json({ files });
   } catch (error: unknown) {
+    console.error('[files:status:GET] Error:', error);
     const message =
       error instanceof Error ? error.message : 'No se pudo consultar la File API.';
     return NextResponse.json({ error: message }, { status: 500 });
@@ -83,8 +84,8 @@ export async function DELETE(req: NextRequest) {
   try {
     const ai = getGeminiServerClient();
     await ai.files.delete({ name });
-  } catch {
-    // Already expired (> 48 h) or deleted
+  } catch (err: unknown) {
+    console.error('[files:status:DELETE] Remote delete skipped:', err);
   }
   return NextResponse.json({ deleted: true, name });
 }

@@ -1,5 +1,5 @@
-export const MAX_FILE_API_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB limit for Gemini File API
-export const DEFAULT_CHUNK_SIZE_BYTES = 8 * 1024 * 1024; // 8 MB chunks to safely pass Cloud Run 32MB request limits
+export const MAX_FILE_API_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB per-file limit for Gemini File API
+export const DEFAULT_CHUNK_SIZE_BYTES = 4 * 1024 * 1024; // 4 MiB = 16 × 256 KiB (Google resumable granularity) & under Vercel's 4.5 MB body limit
 
 export const SUPPORTED_VIDEO_MIME_TYPES = [
   'video/mp4',
@@ -15,6 +15,121 @@ export const SUPPORTED_VIDEO_MIME_TYPES = [
   'video/3gpp',
 ] as const;
 
+export type GeminiModelId =
+  | 'gemini-4-hydrogen'
+  | 'gemini-4-neon'
+  | 'gemini-4-carbon';
+
+export type SupportedThinkingLevel = 'low' | 'medium' | 'high' | 'xhigh';
+export type VideoResolutionSetting = 'low' | 'high';
+export type VideoProcessingMode = 'auto' | 'static' | 'agentic';
+export type VideoContentLayersMode =
+  | 'frames_audio'
+  | 'frames_only'
+  | 'audio_transcript';
+
+export type VideoCutStage = 'rough' | 'fine' | 'color_sound' | 'final';
+
+export interface GeminiModelMeta {
+  id: GeminiModelId;
+  label: string;
+  shortLabel: string;
+  description: string;
+  priceHint: string;
+  supportedThinkingLevels: readonly SupportedThinkingLevel[];
+  defaultThinkingLevel: SupportedThinkingLevel;
+}
+
+export const GEMINI_MODEL_OPTIONS: readonly GeminiModelMeta[] = [
+  {
+    id: 'gemini-4-hydrogen',
+    label: 'Gemini 4 Hydrogen',
+    shortLabel: 'Hydrogen',
+    description: 'Rápido y económico para consultas diarias y desglose de escenas.',
+    priceHint: 'Rápido · $1.50 / 1M',
+    supportedThinkingLevels: ['low', 'medium', 'high', 'xhigh'],
+    defaultThinkingLevel: 'high',
+  },
+  {
+    id: 'gemini-4-neon',
+    label: 'Gemini 4 Neon',
+    shortLabel: 'Neon',
+    description: 'Criterio cinematográfico de frontera con respuesta ágil.',
+    priceHint: 'Equilibrado · $3.00 / 1M',
+    supportedThinkingLevels: ['low', 'medium', 'high', 'xhigh'],
+    defaultThinkingLevel: 'high',
+  },
+  {
+    id: 'gemini-4-carbon',
+    label: 'Gemini 4 Carbon',
+    shortLabel: 'Carbon',
+    description: 'Máxima profundidad analítica para críticas complejas y corte final.',
+    priceHint: 'Profundo · $4.00 / 1M',
+    supportedThinkingLevels: ['low', 'medium', 'high'],
+    defaultThinkingLevel: 'high',
+  },
+] as const;
+
+export const THINKING_LEVEL_OPTIONS: Array<{
+  value: SupportedThinkingLevel;
+  label: string;
+  shortLabel: string;
+  description: string;
+}> = [
+  {
+    value: 'low',
+    label: 'Rápido',
+    shortLabel: 'Bajo',
+    description: 'Respuestas directas con mínima latencia.',
+  },
+  {
+    value: 'medium',
+    label: 'Equilibrado',
+    shortLabel: 'Medio',
+    description: 'Buen balance entre criterio y rapidez.',
+  },
+  {
+    value: 'high',
+    label: 'Profundo',
+    shortLabel: 'Alto',
+    description: 'Análisis detallado de ritmo, planos, luz y subtexto.',
+  },
+  {
+    value: 'xhigh',
+    label: 'Exhaustivo',
+    shortLabel: 'Máximo',
+    description: 'Razonamiento extendido (Hydrogen y Neon).',
+  },
+];
+
+export interface AnalysisSettings {
+  model: GeminiModelId;
+  fps: number;
+  thinkingLevel: SupportedThinkingLevel;
+  resolution: VideoResolutionSetting;
+  processingMode: VideoProcessingMode;
+  contentLayersMode: VideoContentLayersMode;
+}
+
+export const DEFAULT_ANALYSIS_SETTINGS: AnalysisSettings = {
+  model: 'gemini-4-neon',
+  fps: 1,
+  thinkingLevel: 'high',
+  resolution: 'low',
+  processingMode: 'auto',
+  contentLayersMode: 'frames_audio',
+};
+
+export interface ProjectBrief {
+  genre?: string;
+  cutStage?: VideoCutStage;
+  directorIntent?: string;
+  scriptFileName?: string;
+  scriptText?: string;
+  scriptPdfBase64?: string;
+  scriptPdfMimeType?: string;
+}
+
 export interface VideoSceneItem {
   id: string;
   sceneNumber: number;
@@ -28,6 +143,8 @@ export interface VideoSceneItem {
   lightingAndColor: string;
   narrativeAction: string;
   soundDesign: string;
+  dramaticFunction?: string;
+  directorNote?: string;
   paletteHex: [string, string, string];
 }
 
@@ -46,6 +163,212 @@ export interface UploadedGeminiVideo {
   localObjectUrl?: string;
   expirationTime?: string;
   createdAt: string;
+}
+
+export interface AnalysisUsageStats {
+  totalInputTokens?: number;
+  totalCachedTokens?: number;
+  totalOutputTokens?: number;
+  totalThoughtTokens?: number;
+  totalToolUseTokens?: number;
+  totalTokens?: number;
+}
+
+export interface TimestampCitation {
+  label: string;
+  seconds: number;
+  endSeconds?: number;
+  endLabel?: string;
+}
+
+export interface AnalysisQueryRecord {
+  id: string;
+  chatId: string;
+  videoId: string;
+  videoTitle: string;
+  scope: 'full' | 'scene';
+  startTimecode?: string;
+  endTimecode?: string;
+  startOffset?: string;
+  endOffset?: string;
+  fps: number;
+  thinkingLevel: SupportedThinkingLevel;
+  resolution?: VideoResolutionSetting;
+  processingMode?: VideoProcessingMode;
+  contentLayersMode?: VideoContentLayersMode;
+  roleId?: string;
+  comparedVideoTitle?: string;
+  prompt: string;
+  answer: string;
+  thoughtSummary?: string;
+  model: string;
+  interactionId?: string;
+  usage?: AnalysisUsageStats;
+  createdAt: string;
+  citations: TimestampCitation[];
+}
+
+export interface VideoChat {
+  id: string;
+  videoId: string;
+  title: string;
+  roleId?: string;
+  lastInteractionId?: string;
+  lastVideoContextKey?: string;
+  createdAt: string;
+}
+
+export interface VideoChatState {
+  chats: VideoChat[];
+  analyses: AnalysisQueryRecord[];
+}
+
+export function getGeminiModelMeta(modelId?: string): GeminiModelMeta {
+  return (
+    GEMINI_MODEL_OPTIONS.find((m) => m.id === modelId) ||
+    GEMINI_MODEL_OPTIONS[1] // gemini-4-neon
+  );
+}
+
+/**
+ * Normalizes legacy or current Gemini model names.
+ * Replaces deprecated `gemini-4-argon` with `gemini-4-neon`.
+ */
+export function normalizeGeminiModelId(input?: unknown): {
+  valid: boolean;
+  model: GeminiModelId;
+  error?: string;
+} {
+  if (input === undefined || input === null || input === '') {
+    return { valid: true, model: DEFAULT_ANALYSIS_SETTINGS.model };
+  }
+  if (typeof input !== 'string') {
+    return {
+      valid: false,
+      model: DEFAULT_ANALYSIS_SETTINGS.model,
+      error: 'Modelo no válido. Elige gemini-4-hydrogen, gemini-4-neon o gemini-4-carbon.',
+    };
+  }
+  const normalized = input.trim().toLowerCase();
+  if (normalized === 'gemini-4-argon') {
+    return { valid: true, model: 'gemini-4-neon' };
+  }
+  if (
+    normalized === 'gemini-4-hydrogen' ||
+    normalized === 'gemini-4-neon' ||
+    normalized === 'gemini-4-carbon'
+  ) {
+    return { valid: true, model: normalized };
+  }
+  return {
+    valid: false,
+    model: DEFAULT_ANALYSIS_SETTINGS.model,
+    error: `Modelo no soportado: ${input}. Usa gemini-4-hydrogen, gemini-4-neon o gemini-4-carbon.`,
+  };
+}
+
+export function validateThinkingLevelForModel(
+  input: unknown,
+  model: GeminiModelId = DEFAULT_ANALYSIS_SETTINGS.model
+): {
+  valid: boolean;
+  level: SupportedThinkingLevel;
+  error?: string;
+} {
+  const modelMeta = getGeminiModelMeta(model);
+  if (input === undefined || input === null || input === '') {
+    return { valid: true, level: modelMeta.defaultThinkingLevel };
+  }
+  if (typeof input !== 'string') {
+    return {
+      valid: false,
+      level: modelMeta.defaultThinkingLevel,
+      error: 'Selecciona un nivel de razonamiento válido (low, medium, high o xhigh).',
+    };
+  }
+  const lower = input.trim().toLowerCase();
+  if (lower === 'minimal') {
+    return {
+      valid: false,
+      level: modelMeta.defaultThinkingLevel,
+      error: `El nivel "minimal" no está soportado en ${model}. Usa low, medium o high.`,
+    };
+  }
+  if (lower === 'low' || lower === 'medium' || lower === 'high' || lower === 'xhigh') {
+    if (!modelMeta.supportedThinkingLevels.includes(lower)) {
+      return {
+        valid: true,
+        level: 'high',
+      };
+    }
+    return { valid: true, level: lower };
+  }
+  return {
+    valid: false,
+    level: modelMeta.defaultThinkingLevel,
+    error: 'Nivel de razonamiento no válido. Usa low, medium, high o xhigh.',
+  };
+}
+
+/** Shared by API routes and persisted browser preferences. */
+export function validateAnalysisSettings(input: {
+  model?: unknown;
+  fps?: unknown;
+  thinkingLevel?: unknown;
+  resolution?: unknown;
+  processingMode?: unknown;
+  contentLayersMode?: unknown;
+}): { valid: true; settings: AnalysisSettings } | { valid: false; error: string } {
+  const modelCheck = normalizeGeminiModelId(input.model);
+  if (!modelCheck.valid) return { valid: false, error: modelCheck.error! };
+
+  const fps = input.fps === undefined ? DEFAULT_ANALYSIS_SETTINGS.fps : input.fps;
+  if (typeof fps !== 'number' || !Number.isFinite(fps) || fps <= 0 || fps > 24) {
+    return {
+      valid: false,
+      error: 'Los FPS deben ser un número mayor que 0 y menor o igual que 24.',
+    };
+  }
+
+  const thinking = validateThinkingLevelForModel(input.thinkingLevel, modelCheck.model);
+  if (!thinking.valid) return { valid: false, error: thinking.error! };
+
+  const rawRes = input.resolution === undefined ? DEFAULT_ANALYSIS_SETTINGS.resolution : input.resolution;
+  if (rawRes !== 'low' && rawRes !== 'high') {
+    return { valid: false, error: 'Resolución visual no válida. Elige low o high.' };
+  }
+
+  const rawProc =
+    input.processingMode === undefined
+      ? DEFAULT_ANALYSIS_SETTINGS.processingMode
+      : input.processingMode;
+  if (rawProc !== 'auto' && rawProc !== 'static' && rawProc !== 'agentic') {
+    return { valid: false, error: 'Modo de lectura no válido. Elige auto, static o agentic.' };
+  }
+
+  const rawLayers =
+    input.contentLayersMode === undefined
+      ? DEFAULT_ANALYSIS_SETTINGS.contentLayersMode
+      : input.contentLayersMode;
+  if (
+    rawLayers !== 'frames_audio' &&
+    rawLayers !== 'frames_only' &&
+    rawLayers !== 'audio_transcript'
+  ) {
+    return { valid: false, error: 'Capas de análisis no válidas.' };
+  }
+
+  return {
+    valid: true,
+    settings: {
+      model: modelCheck.model,
+      fps,
+      thinkingLevel: thinking.level,
+      resolution: rawRes,
+      processingMode: rawProc,
+      contentLayersMode: rawLayers,
+    },
+  };
 }
 
 /**
@@ -93,118 +416,6 @@ export function formatFriendlyDuration(totalSeconds?: number): string {
   return `${sec} s`;
 }
 
-export type SupportedThinkingLevel = 'LOW' | 'MEDIUM' | 'HIGH';
-
-export const THINKING_LEVEL_OPTIONS: Array<{
-  value: SupportedThinkingLevel;
-  label: string;
-  shortLabel: string;
-  description: string;
-}> = [
-  {
-    value: 'LOW',
-    label: 'Rápido',
-    shortLabel: 'Rápido',
-    description: 'Menos razonamiento para preguntas directas.',
-  },
-  {
-    value: 'MEDIUM',
-    label: 'Equilibrado',
-    shortLabel: 'Medio',
-    description: 'Equilibra profundidad y tiempo de respuesta.',
-  },
-  {
-    value: 'HIGH',
-    label: 'Profundo',
-    shortLabel: 'Alto',
-    description: 'Más razonamiento para escenas y preguntas complejas.',
-  },
-];
-
-export function validateThinkingLevelForArgon(input?: string): {
-  valid: boolean;
-  level: SupportedThinkingLevel;
-  error?: string;
-} {
-  if (!input) {
-    return { valid: true, level: 'MEDIUM' };
-  }
-  const upper = input.trim().toUpperCase();
-  if (upper === 'MINIMAL') {
-    return {
-      valid: false,
-      level: 'MEDIUM',
-      error: 'ThinkingLevel.MINIMAL no está soportado en gemini-4-argon. Usa LOW, MEDIUM o HIGH.',
-    };
-  }
-  if (upper === 'LOW' || upper === 'MEDIUM' || upper === 'HIGH') {
-    return { valid: true, level: upper };
-  }
-  return {
-    valid: false,
-    level: 'MEDIUM',
-    error: 'Nivel de thinking no válido. Selecciona LOW, MEDIUM o HIGH.',
-  };
-}
-
-export interface AnalysisSettings {
-  fps: number;
-  thinkingLevel: SupportedThinkingLevel;
-}
-
-export const DEFAULT_ANALYSIS_SETTINGS: AnalysisSettings = {
-  fps: 1,
-  thinkingLevel: 'MEDIUM',
-};
-
-/** Shared by both API routes and persisted browser preferences. */
-export function validateAnalysisSettings(input: {
-  fps?: unknown;
-  thinkingLevel?: unknown;
-}): { valid: true; settings: AnalysisSettings } | { valid: false; error: string } {
-  const fps = input.fps === undefined ? DEFAULT_ANALYSIS_SETTINGS.fps : input.fps;
-  if (typeof fps !== 'number' || !Number.isFinite(fps) || fps <= 0 || fps > 24) {
-    return { valid: false, error: 'Los FPS deben ser un número mayor que 0 y menor o igual que 24.' };
-  }
-  if (input.thinkingLevel !== undefined && typeof input.thinkingLevel !== 'string') {
-    return { valid: false, error: 'Selecciona un nivel de razonamiento: LOW, MEDIUM o HIGH.' };
-  }
-  const thinking = validateThinkingLevelForArgon(input.thinkingLevel as string | undefined);
-  if (!thinking.valid) return { valid: false, error: thinking.error! };
-  return { valid: true, settings: { fps, thinkingLevel: thinking.level } };
-}
-
-export interface AnalysisQueryRecord {
-  id: string;
-  chatId: string;
-  videoId: string;
-  videoTitle: string;
-  scope: 'full' | 'scene';
-  startTimecode?: string;
-  endTimecode?: string;
-  startOffset?: string;
-  endOffset?: string;
-  fps: number;
-  thinkingLevel: SupportedThinkingLevel;
-  prompt: string;
-  answer: string;
-  model: string;
-  createdAt: string;
-  citations: Array<{ label: string; seconds: number }>;
-}
-
-export interface VideoChat {
-  id: string;
-  videoId: string;
-  title: string;
-  createdAt: string;
-}
-
-export interface VideoChatState {
-  chats: VideoChat[];
-  analyses: AnalysisQueryRecord[];
-}
-
 /**
  * Parses a timecode string ("MM:SS", "HH:MM:SS", or "45s") into total integer seconds.
  * Returns null if the format is invalid or negative.
@@ -213,13 +424,11 @@ export function parseTimecodeToSeconds(input: string): number | null {
   const trimmed = input.trim();
   if (!trimmed) return null;
 
-  // Support "45s" format directly
   if (/^\d+(\.\d+)?s$/i.test(trimmed)) {
     const val = Math.floor(parseFloat(trimmed.slice(0, -1)));
     return Number.isFinite(val) && val >= 0 ? val : null;
   }
 
-  // Support plain integer seconds if only digits
   if (/^\d+$/.test(trimmed)) {
     const val = parseInt(trimmed, 10);
     return Number.isFinite(val) && val >= 0 ? val : null;
@@ -266,7 +475,7 @@ export function formatSecondsToTimecode(totalSeconds: number, forceHours = false
 }
 
 /**
- * Converts a timecode ("01:25") or number of seconds (85) into Gemini's Protobuf Duration string ("85s").
+ * Converts a timecode ("01:25") or number of seconds (85) into Gemini's Duration string ("85s").
  */
 export function toGeminiOffsetString(tcOrSeconds: string | number | undefined): string | undefined {
   if (tcOrSeconds === undefined || tcOrSeconds === null || tcOrSeconds === '') {
@@ -337,7 +546,6 @@ export function validateSceneRange(
 
 /**
  * Extracts video duration in seconds from Gemini File API videoMetadata object.
- * Gemini File API returns `{ videoDuration: "45s" }` or `{ videoDuration: "45.500000s" }`.
  */
 export function parseGeminiVideoDuration(
   videoMetadata?: Record<string, unknown> | null
@@ -464,8 +672,9 @@ export function validateVideoFile(file: {
   const inferredMime = extToMime[ext] || rawType;
 
   const isSupported =
-    SUPPORTED_VIDEO_MIME_TYPES.includes(inferredMime as (typeof SUPPORTED_VIDEO_MIME_TYPES)[number]) ||
-    rawType.startsWith('video/');
+    SUPPORTED_VIDEO_MIME_TYPES.includes(
+      inferredMime as (typeof SUPPORTED_VIDEO_MIME_TYPES)[number]
+    ) || rawType.startsWith('video/');
 
   if (!isSupported) {
     return {
@@ -480,61 +689,164 @@ export function validateVideoFile(file: {
   };
 }
 
+export type InteractionsVideoMimeType =
+  | 'video/mp4'
+  | 'video/mpeg'
+  | 'video/mpg'
+  | 'video/mov'
+  | 'video/avi'
+  | 'video/x-flv'
+  | 'video/webm'
+  | 'video/wmv'
+  | 'video/3gpp';
+
 /**
- * Builds the exact @google/genai Part structure with fileData and optional videoMetadata.
+ * Normalizes MIME types for Gemini Interactions API VideoContent schema
+ * (e.g., macOS QuickTime `video/quicktime` -> `video/mov`, `video/x-msvideo` -> `video/avi`).
  */
-export function buildVideoPart(params: {
+export function normalizeInteractionsVideoMimeType(
+  mimeType?: string
+): InteractionsVideoMimeType {
+  const lower = (mimeType || '').trim().toLowerCase();
+  if (lower === 'video/quicktime' || lower === 'video/mov') return 'video/mov';
+  if (lower === 'video/x-msvideo' || lower === 'video/avi') return 'video/avi';
+  if (lower === 'video/mpeg') return 'video/mpeg';
+  if (lower === 'video/mpg') return 'video/mpg';
+  if (lower === 'video/x-flv') return 'video/x-flv';
+  if (lower === 'video/webm') return 'video/webm';
+  if (lower === 'video/wmv' || lower === 'video/x-ms-wmv') return 'video/wmv';
+  if (lower === 'video/3gpp') return 'video/3gpp';
+  return 'video/mp4';
+}
+
+export interface InteractionsVideoContentBlock {
+  type: 'video';
+  uri: string;
+  mime_type: InteractionsVideoMimeType;
+  name?: string;
+  resolution?: VideoResolutionSetting;
+  processing:
+    | 'agentic'
+    | {
+        type: 'static';
+        start_offset?: string;
+        end_offset?: string;
+        fps?: number;
+        content_layers?: Array<'frames' | 'audio' | 'transcript'>;
+      };
+}
+
+/**
+ * Builds an Interactions API VideoContent block supporting Agentic Video Understanding,
+ * static clipping/FPS/content_layers, and per-item media resolution.
+ */
+export function buildInteractionsVideoContent(params: {
   fileUri: string;
   mimeType: string;
+  name?: string;
   startOffset?: string;
   endOffset?: string;
   fps?: number;
-}) {
-  const { fileUri, mimeType, startOffset, endOffset, fps } = params;
+  resolution?: VideoResolutionSetting;
+  processingMode?: VideoProcessingMode;
+  durationSeconds?: number;
+  contentLayersMode?: VideoContentLayersMode;
+}): InteractionsVideoContentBlock {
+  const isClip = Boolean(params.startOffset || params.endOffset);
+  const fps = params.fps ?? 1;
+  const contentLayersMode = params.contentLayersMode ?? 'frames_audio';
+  const processingMode = params.processingMode ?? 'auto';
 
-  const videoMetadata: {
-    startOffset?: string;
-    endOffset?: string;
-    fps?: number;
-  } = {};
+  const useAgentic =
+    !isClip &&
+    contentLayersMode === 'frames_audio' &&
+    (processingMode === 'agentic' ||
+      (processingMode === 'auto' &&
+        (params.durationSeconds ?? 0) >= 300 &&
+        fps === 1));
 
-  if (startOffset) videoMetadata.startOffset = startOffset;
-  if (endOffset) videoMetadata.endOffset = endOffset;
-  if (fps !== undefined && fps > 0 && fps <= 24) {
-    videoMetadata.fps = fps;
-  }
-
-  const hasVideoMetadata = Object.keys(videoMetadata).length > 0;
+  const contentLayers: Array<'frames' | 'audio' | 'transcript'> =
+    contentLayersMode === 'frames_only'
+      ? ['frames']
+      : contentLayersMode === 'audio_transcript'
+        ? ['audio', 'transcript']
+        : ['frames', 'audio'];
 
   return {
-    fileData: {
-      fileUri,
-      mimeType: mimeType || 'video/mp4',
-    },
-    ...(hasVideoMetadata ? { videoMetadata } : {}),
+    type: 'video',
+    uri: params.fileUri,
+    mime_type: normalizeInteractionsVideoMimeType(params.mimeType),
+    ...(params.name ? { name: params.name } : {}),
+    ...(params.resolution ? { resolution: params.resolution } : {}),
+    processing: useAgentic
+      ? 'agentic'
+      : {
+          type: 'static',
+          ...(params.startOffset ? { start_offset: params.startOffset } : {}),
+          ...(params.endOffset ? { end_offset: params.endOffset } : {}),
+          ...(fps > 0 && fps <= 24 ? { fps } : {}),
+          content_layers: contentLayers,
+        },
   };
+}
+
+/**
+ * Computes a deterministic fingerprint for the current video context in a chat.
+ * If unchanged across turns, the server can reuse the video via `previous_interaction_id`
+ * and maximize Gemini 4's 95% implicit cache discount.
+ */
+export function computeVideoContextKey(params: {
+  fileUri: string;
+  comparedFileUri?: string;
+  startOffset?: string;
+  endOffset?: string;
+  fps: number;
+  resolution: VideoResolutionSetting;
+  processingMode: VideoProcessingMode;
+  contentLayersMode: VideoContentLayersMode;
+  scriptHash?: string;
+}): string {
+  return JSON.stringify([
+    params.fileUri,
+    params.comparedFileUri || '',
+    params.startOffset || '',
+    params.endOffset || '',
+    params.fps,
+    params.resolution,
+    params.processingMode,
+    params.contentLayersMode,
+    params.scriptHash || '',
+  ]);
 }
 
 /**
  * Extracts timestamp citations like [00:15], [01:24 - 01:40], or (02:10) from analysis text.
  */
-export function extractTimestampCitations(
-  text: string
-): Array<{ label: string; seconds: number }> {
+export function extractTimestampCitations(text: string): TimestampCitation[] {
   if (!text) return [];
-  const regex = /\[?(\d{1,2}:\d{2}(?::\d{2})?)(?:\s*[-–]\s*\d{1,2}:\d{2}(?::\d{2})?)?\]?/g;
-  const seen = new Set<number>();
-  const results: Array<{ label: string; seconds: number }> = [];
+  const regex =
+    /\[(\d{1,2}:\d{2}(?::\d{2})?)(?:\s*[-–—]\s*(\d{1,2}:\d{2}(?::\d{2})?))?\]|\((\d{1,2}:\d{2}(?::\d{2})?)(?:\s*[-–—]\s*(\d{1,2}:\d{2}(?::\d{2})?))?\)/g;
+  const seen = new Set<string>();
+  const results: TimestampCitation[] = [];
 
   let match: RegExpExecArray | null;
   while ((match = regex.exec(text)) !== null) {
-    const startTc = match[1];
+    const startTc = match[1] || match[3];
+    const endTc = match[2] || match[4];
+    if (!startTc) continue;
     const sec = parseTimecodeToSeconds(startTc);
-    if (sec !== null && !seen.has(sec)) {
-      seen.add(sec);
+    if (sec === null) continue;
+    const endSec = endTc ? parseTimecodeToSeconds(endTc) : null;
+    const validEnd = endSec !== null && endSec > sec ? endSec : undefined;
+    const key = `${sec}-${validEnd ?? ''}`;
+    if (!seen.has(key)) {
+      seen.add(key);
       results.push({
         label: formatSecondsToTimecode(sec),
         seconds: sec,
+        ...(validEnd !== undefined
+          ? { endSeconds: validEnd, endLabel: formatSecondsToTimecode(validEnd) }
+          : {}),
       });
     }
   }
@@ -554,7 +866,7 @@ export function formatByteSize(bytes: number): string {
 }
 
 /**
- * Computes byte slice ranges for chunked uploading.
+ * Computes byte slice ranges for chunked resumable uploading.
  */
 export function calculateChunkPlan(
   fileSize: number,
@@ -624,8 +936,7 @@ export function probeLocalVideoMetadata(
 }
 
 /**
- * Safely parses a Fetch Response as JSON without throwing `Unexpected token '<', "<!DOCTYPE "... is not valid JSON`
- * when an API route or proxy returns an HTML error page (e.g., 404, 403, 502).
+ * Safely parses a Fetch Response as JSON without throwing SyntaxError on HTML proxy error pages.
  */
 export async function safeParseJsonResponse<T = Record<string, unknown>>(
   res: Response,
@@ -650,11 +961,12 @@ export async function safeParseJsonResponse<T = Record<string, unknown>>(
       ok: res.ok,
       status,
       data: null,
-      error: res.ok ? undefined : `${fallbackContext} devolvió una respuesta vacía (HTTP ${status}).`,
+      error: res.ok
+        ? undefined
+        : `${fallbackContext} devolvió una respuesta vacía (HTTP ${status}).`,
     };
   }
 
-  // Detect HTML responses (<!DOCTYPE html>, <html>, etc.) before calling JSON.parse
   if (trimmed.startsWith('<') || /^<!doctype/i.test(trimmed) || /^<html/i.test(trimmed)) {
     const titleMatch = trimmed.match(/<title[^>]*>([^<]+)<\/title>/i);
     const cleanTitle = titleMatch ? titleMatch[1].trim() : '';
@@ -663,8 +975,7 @@ export async function safeParseJsonResponse<T = Record<string, unknown>>(
         ok: false,
         status,
         data: null,
-        error:
-          'Permiso denegado (HTTP 403). Verifica la clave GEMINI_API_KEY.',
+        error: 'Permiso denegado (HTTP 403). Verifica la clave GEMINI_API_KEY.',
       };
     }
     if (status === 404) {
@@ -673,7 +984,7 @@ export async function safeParseJsonResponse<T = Record<string, unknown>>(
         status,
         data: null,
         error:
-          'Ruta de API no encontrada (HTTP 404). Asegúrate de ejecutar el servidor con `npm run dev`.',
+          'Ruta de API no encontrada (HTTP 404). Comprueba que la aplicación está desplegada correctamente.',
       };
     }
     if (status === 413) {
@@ -722,17 +1033,25 @@ export async function safeParseJsonResponse<T = Record<string, unknown>>(
 }
 
 /**
- * Turns raw server / Gemini errors into short, friendly Spanish messages for non-technical users.
+ * Turns raw server / Gemini errors into short, clear Spanish messages.
  */
 export function formatAnalysisErrorMessage(rawError: unknown): string {
   const msg = rawError instanceof Error ? rawError.message : String(rawError || '');
+
+  if (
+    msg.includes('AbortError') ||
+    msg.toLowerCase().includes('aborted') ||
+    msg.toLowerCase().includes('cancelad')
+  ) {
+    return 'Operación cancelada.';
+  }
 
   if (
     /<!doctype/i.test(msg) ||
     msg.includes('Unexpected token') ||
     msg.includes('is not valid JSON')
   ) {
-    return 'No se ha podido conectar con el servidor. Comprueba que la aplicación está en marcha y vuelve a intentarlo.';
+    return 'No se ha podido conectar con el servidor. Comprueba tu conexión y vuelve a intentarlo.';
   }
 
   if (msg.includes('GEMINI_API_KEY')) {
@@ -744,7 +1063,7 @@ export function formatAnalysisErrorMessage(rawError: unknown): string {
     msg.includes('404') ||
     msg.includes('NOT_FOUND')
   ) {
-    return 'Este vídeo ya no está disponible (los vídeos se guardan solo 48 horas). Vuelve a subirlo para seguir preguntando.';
+    return 'Este cortometraje ha caducado en la IA (se guarda 48 horas). Usa «Renovar vídeo» para resubirlo conservando todos tus chats.';
   }
 
   if (
@@ -753,9 +1072,9 @@ export function formatAnalysisErrorMessage(rawError: unknown): string {
     msg.includes('permission-denied')
   ) {
     if (msg.toLowerCase().includes('file') || msg.includes('files/')) {
-      return 'No se puede acceder a este vídeo con la clave actual. Vuelve a subirlo para seguir preguntando.';
+      return 'No se puede acceder a este vídeo con la clave actual. Usa «Renovar vídeo» para volver a subirlo.';
     }
-    return 'Permiso denegado. Verifica que la clave GEMINI_API_KEY es correcta.';
+    return 'Permiso denegado. Verifica tu clave GEMINI_API_KEY y el plan del modelo seleccionado.';
   }
 
   return msg || 'Algo ha salido mal. Vuelve a intentarlo en unos segundos.';

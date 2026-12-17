@@ -5,18 +5,18 @@ import './globals.css';
 const figtree = Figtree({
   subsets: ['latin'],
   variable: '--font-figtree',
-  weight: ['400', '500', '600', '700'],
+  display: 'swap',
 });
 
 const fraunces = Fraunces({
   subsets: ['latin'],
   variable: '--font-fraunces',
-  weight: ['500', '600', '700'],
+  display: 'swap',
 });
 
-const TITLE = 'KinoScope — Entiende cualquier vídeo';
+const TITLE = 'KinoScope Studio — Crítica cinematográfica para tu cortometraje';
 const DESCRIPTION =
-  'Sube un vídeo y hazle preguntas: la IA te explica escenas, planos, luz y sonido de forma sencilla.';
+  'Sube tu cortometraje y recibe notas honestas de dirección, montaje, fotografía, sonido y guion con citas exactas por código de tiempo.';
 
 export const metadata: Metadata = {
   title: TITLE,
@@ -30,7 +30,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
     <html lang="es" className={`${figtree.variable} ${fraunces.variable} dark`}>
       <body
         suppressHydrationWarning
-        className="bg-[#0e0f13] text-zinc-100 font-sans antialiased selection:bg-amber-400/30 selection:text-amber-100"
+        className="bg-[#0b0c10] text-zinc-100 font-sans antialiased selection:bg-amber-400/30 selection:text-amber-100"
       >
         {children}
       </body>
