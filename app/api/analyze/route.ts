@@ -4,6 +4,7 @@ import { metric } from '@vercel/functions';
 import { getGeminiServerClient } from '@/lib/gemini-server';
 import { getActiveGeminiFile } from '@/lib/gemini-files';
 import { buildFilmmakerSystemInstruction } from '@/lib/filmmaker-personas';
+import { parseGeminiInteractionStreamEvent } from '@/lib/interactions-stream';
 import {
   type AnalysisUsageStats,
   type ProjectBrief,
@@ -326,55 +327,35 @@ export async function POST(req: NextRequest) {
           for await (const event of geminiStream) {
             if (req.signal.aborted) break;
 
-            if (event.event_type === 'interaction.created') {
-              interactionId = event.interaction?.id || interactionId;
-            } else if (event.event_type === 'step.start') {
-              const stepType = (event.step as { type?: string } | undefined)?.type;
-              if (stepType === 'thought') {
-                emit({ type: 'status', message: 'Razonando notas de dirección…' });
-              } else if (stepType === 'processing_call') {
-                emit({
-                  type: 'status',
-                  message: 'Inspeccionando planos y audio clave del cortometraje…',
-                });
-              } else if (stepType === 'model_output') {
-                emit({ type: 'status', message: 'Redactando crítica…' });
-              }
-            } else if (event.event_type === 'step.delta') {
-              const delta = event.delta as {
-                type?: string;
-                text?: string;
-                content?: { type?: string; text?: string };
-              };
-              if (delta.type === 'text' && typeof delta.text === 'string') {
-                answerText += delta.text;
-                emit({ type: 'delta', text: delta.text });
-              } else if (
-                delta.type === 'thought_summary' &&
-                delta.content?.type === 'text' &&
-                typeof delta.content.text === 'string'
-              ) {
-                thoughtSummary += delta.content.text;
-                emit({ type: 'thought', text: delta.content.text });
-              }
-            } else if (event.event_type === 'interaction.completed') {
-              interactionId = event.interaction?.id || interactionId;
-              const rawUsage = event.interaction?.usage;
-              if (rawUsage) {
-                usage = {
-                  totalInputTokens: rawUsage.total_input_tokens,
-                  totalCachedTokens: rawUsage.total_cached_tokens,
-                  totalOutputTokens: rawUsage.total_output_tokens,
-                  totalThoughtTokens: rawUsage.total_thought_tokens,
-                  totalToolUseTokens: rawUsage.total_tool_use_tokens,
-                  totalTokens: rawUsage.total_tokens,
-                };
-              }
-            } else if (event.event_type === 'error') {
-              const errMsg =
-                (event as { error?: { message?: string } }).error?.message ||
-                'Error durante la generación en Gemini.';
-              throw new Error(errMsg);
+            const parsed = parseGeminiInteractionStreamEvent(event);
+            switch (parsed.kind) {
+              case 'created':
+                interactionId = parsed.interactionId || interactionId;
+                break;
+              case 'status':
+                emit({ type: 'status', message: parsed.message });
+                break;
+              case 'text_delta':
+                answerText += parsed.text;
+                emit({ type: 'delta', text: parsed.text });
+                break;
+              case 'thought_delta':
+                thoughtSummary += parsed.text;
+                emit({ type: 'thought', text: parsed.text });
+                break;
+              case 'completed':
+                interactionId = parsed.interactionId || interactionId;
+                if (parsed.usage) {
+                  usage = parsed.usage;
+                }
+                break;
+              case 'error':
+                throw new Error(parsed.message);
+              case 'ignore':
+                if (parsed.interactionId) {
+                  interactionId = parsed.interactionId;
+                }
+                break;
             }
           }
 

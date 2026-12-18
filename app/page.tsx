@@ -677,12 +677,17 @@ export default function KinoScopeStudioPage() {
             .map((line) => line.slice(5).trim());
           if (dataLines.length === 0) continue;
 
-          let evt: Record<string, unknown>;
+          let evt: Record<string, unknown> | null;
           try {
-            evt = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
+            const parsed = JSON.parse(dataLines.join('\n')) as unknown;
+            evt =
+              parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+                ? (parsed as Record<string, unknown>)
+                : null;
           } catch {
             continue;
           }
+          if (!evt) continue;
 
           if (evt.type === 'status' && typeof evt.message === 'string') {
             setStreamingByChat((prev) => {
