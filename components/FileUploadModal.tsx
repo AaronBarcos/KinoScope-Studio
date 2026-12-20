@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useRef, useState } from 'react';
+import { sourceSignature, matchesOriginal } from '@/lib/montage-storage';
 import {
   Upload,
   X,
@@ -188,6 +189,31 @@ async function queryGeminiUploadStatus(
   };
 }
 
+// A failed status query leaves the last confirmed byte offset unchanged.
+async function recoverUpload(
+  uploadUrl: string,
+  signal: AbortSignal,
+  meta: { displayName: string; mimeType: string; sizeBytes: number }
+): Promise<{ file?: GeminiUploadedFileMetadata; receivedBytes?: number | null } | null> {
+  const q = await queryGeminiUploadStatus(uploadUrl, signal).catch((err) => {
+    if (signal.aborted) throw err;
+    return null;
+  });
+  if (!q) return null;
+  if (q.status === 404 || q.status === 410 || q.uploadStatus === 'cancelled') {
+    throw new Error('La sesión de subida expiró en Gemini. Vuelve a iniciar la subida.');
+  }
+  if (q.uploadStatus === 'final') {
+    try {
+      const file = parseGeminiUploadedFilePayload(JSON.parse(q.bodyText), meta);
+      if (file) return { file };
+    } catch {
+      return null;
+    }
+  }
+  return q.ok && q.uploadStatus === 'active' ? { receivedBytes: q.receivedBytes } : null;
+}
+
 export function FileUploadModal({
   isOpen,
   onClose,
@@ -360,6 +386,9 @@ export function FileUploadModal({
       setUploadedBytes(0);
       setStatusMessage('Preparando conexión con Gemini…');
 
+      if (renewTargetVideo && !await matchesOriginal(renewTargetVideo,selectedFile)) {
+        throw new Error('El archivo no coincide con el original. Si es otro montaje, súbelo como un vídeo nuevo.');
+      }
       const displayName = renewTargetVideo?.displayName || selectedFile.name;
       const mimeType =
         check.normalizedMimeType || selectedFile.type || 'video/mp4';
@@ -506,63 +535,24 @@ export function FileUploadModal({
           );
           await waitWithAbort(1000 * consecutiveFailures, controller.signal);
 
-          // Query Google's resumable session so retries resume from the exact committed byte offset
-          try {
-            const q = await queryGeminiUploadStatus(uploadUrl, controller.signal);
-            if (
-              q.status === 404 ||
-              q.status === 410 ||
-              q.uploadStatus === 'cancelled'
-            ) {
-              throw new Error(
-                'La sesión de subida expiró en Gemini. Vuelve a iniciar la subida.'
-              );
-            }
-            if (q.uploadStatus === 'final') {
-              let parsedFinal: unknown = null;
-              try {
-                parsedFinal = JSON.parse(q.bodyText);
-              } catch {
-                parsedFinal = null;
-              }
-              const recovered = parseGeminiUploadedFilePayload(parsedFinal, {
-                displayName,
-                mimeType,
-                sizeBytes: selectedFile.size,
-              });
-              if (recovered) {
-                geminiFile = recovered;
-                offset = selectedFile.size;
-                setUploadedBytes(selectedFile.size);
-                setProgressPct(90);
-                break;
-              }
-            }
-            if (
-              q.ok &&
-              q.uploadStatus === 'active' &&
-              q.receivedBytes !== null &&
-              q.receivedBytes > offset
-            ) {
-              offset = q.receivedBytes;
-              consecutiveFailures = 0;
-              setUploadedBytes(offset);
-              setProgressPct(
-                Math.max(
-                  1,
-                  Math.min(90, Math.round((offset / selectedFile.size) * 90))
-                )
-              );
-            }
-          } catch (queryErr: unknown) {
-            if (controller.signal.aborted) throw queryErr;
-            if (
-              queryErr instanceof Error &&
-              queryErr.message.includes('sesión de subida expiró')
-            ) {
-              throw queryErr;
-            }
-            // If query itself hit a transient blip, retry current offset on next iteration
+          const recovery = await recoverUpload(uploadUrl, controller.signal, {
+            displayName,
+            mimeType,
+            sizeBytes: selectedFile.size,
+          });
+          if (recovery?.file) {
+            geminiFile = recovery.file;
+            setUploadedBytes(selectedFile.size);
+            setProgressPct(90);
+            break;
+          }
+          if (recovery?.receivedBytes && recovery.receivedBytes > offset) {
+            offset = recovery.receivedBytes;
+            consecutiveFailures = 0;
+            setUploadedBytes(offset);
+            setProgressPct(
+              Math.max(1, Math.min(90, Math.round((offset / selectedFile.size) * 90)))
+            );
           }
         }
       }
@@ -601,6 +591,8 @@ export function FileUploadModal({
           probedMeta.durationSeconds || geminiFile.durationSeconds,
         aspectRatio: probedMeta.aspectRatio,
         localObjectUrl: URL.createObjectURL(selectedFile),
+        localFile: selectedFile,
+        sourceSignature: await sourceSignature(selectedFile),
         expirationTime: geminiFile.expirationTime,
         createdAt: renewTargetVideo?.createdAt || new Date().toISOString(),
       });

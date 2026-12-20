@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useRef, useState } from 'react';
+import { useMontage } from '@/hooks/use-montage';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
@@ -236,6 +237,7 @@ export function AnalysisInspector({
   isExpanded,
   onToggleExpand,
 }: AnalysisInspectorProps) {
+  const montage = useMontage();
   const [promptText, setPromptText] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -697,6 +699,20 @@ export function AnalysisInspector({
                       </div>
 
                       <div className="flex items-center gap-1 ml-auto">
+                        {!isVideoExpired && (
+                          <button
+                            type="button"
+                            disabled={!!montage.busy}
+                            onClick={() => montage.propose([
+                              'Aplica los consejos de montaje de esta crítica al vídeo activo.',
+                              item.scope === 'scene' ? 'Fragmento '+item.startTimecode+'–'+item.endTimecode : '',
+                              item.prompt.slice(0,2000),item.answer.slice(0,20000)
+                            ].join('\n'))}
+                            className="inline-flex items-center gap-1 rounded-lg bg-amber-400/10 px-2 py-1.5 text-xs text-amber-200 disabled:opacity-40"
+                          >
+                            <Scissors className="size-3.5"/> Probar montaje
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => void handleCopyAnswer(item.id, item.answer)}
@@ -834,6 +850,12 @@ export function AnalysisInspector({
               )}
             </div>
 
+            <button type="button" disabled={!!montage.busy || isAnalyzing}
+              onClick={() => montage.propose(promptText.trim() ?
+                (scope==='scene' ? 'En el fragmento '+startTimecode+'–'+endTimecode+': ' : '') + promptText : '')}
+              className="inline-flex items-center gap-1.5 text-amber-200 hover:text-amber-100 disabled:opacity-40">
+              <Scissors className="size-3.5"/>{promptText.trim() ? 'Proponer montaje' : 'Montaje'}
+            </button>
             <button
               type="button"
               disabled={isAnalyzing}

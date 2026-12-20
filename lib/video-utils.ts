@@ -162,6 +162,9 @@ export interface UploadedGeminiVideo {
   aspectRatio?: string;
   /** Session-only blob URL of the user's local file, used just for on-screen playback. */
   localObjectUrl?: string;
+  /** Browser-only handle to the original. Never serialize or send for montage. */
+  localFile?: File;
+  sourceSignature?: string;
   expirationTime?: string;
   createdAt: string;
 }
@@ -1029,8 +1032,11 @@ export function probeLocalVideoMetadata(
     tempVideo.muted = true;
 
     const cleanup = () => {
-      URL.revokeObjectURL(url);
+      tempVideo.onloadedmetadata = null;
+      tempVideo.onerror = null;
       tempVideo.removeAttribute('src');
+      tempVideo.load();
+      URL.revokeObjectURL(url);
     };
 
     const timeout = window.setTimeout(() => {

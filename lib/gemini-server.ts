@@ -25,12 +25,13 @@ export function resolveServerGeminiApiKey(explicitKey?: string): string {
   );
 }
 
-export function getGeminiServerClient(explicitKey?: string): GoogleGenAI {
+export function getGeminiServerClient(explicitKey?: string, apiVersion?: 'v1beta'): GoogleGenAI {
   const apiKey = resolveServerGeminiApiKey(explicitKey);
 
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
+      ...(apiVersion ? { apiVersion } : {}),
       timeout: 290_000,
     },
   });

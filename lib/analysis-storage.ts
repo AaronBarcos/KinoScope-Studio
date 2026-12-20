@@ -92,13 +92,14 @@ export function loadVideosFromLocalStorage(): UploadedGeminiVideo[] {
       createdAt: item.createdAt,
       // Blob URLs never survive a reload
       localObjectUrl: undefined,
+      sourceSignature: item.sourceSignature,
     }));
 }
 
 export function saveVideosToLocalStorage(videos: UploadedGeminiVideo[]): void {
   writeJson(
     LOCAL_VIDEOS_KEY,
-    videos.map((v) => ({ ...v, localObjectUrl: undefined }))
+    videos.map((v) => ({ ...v, localObjectUrl: undefined, localFile: undefined }))
   );
 }
 
@@ -239,6 +240,8 @@ export function rebindExpiredVideoInState(params: {
             durationSeconds: replacement.durationSeconds || v.durationSeconds,
             aspectRatio: replacement.aspectRatio || v.aspectRatio,
             localObjectUrl: replacement.localObjectUrl || v.localObjectUrl,
+            localFile: replacement.localFile,
+            sourceSignature: replacement.sourceSignature,
             expirationTime: replacement.expirationTime,
           }
         : v

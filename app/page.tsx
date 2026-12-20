@@ -11,6 +11,7 @@ import {
   RefreshCw,
   Layers3,
   ListVideo,
+  Scissors,
   X,
 } from 'lucide-react';
 import {
@@ -75,8 +76,10 @@ import { FileUploadModal } from '@/components/FileUploadModal';
 import { AnalysisSettingsPanel } from '@/components/AnalysisSettingsPanel';
 import { ProjectContextDrawer } from '@/components/ProjectContextDrawer';
 import { VideoTimeline } from '@/components/VideoTimeline';
+import { MontageProvider, MontageMonitor, MontagePanel } from '@/components/Montage';
+import { deleteDraft, matchesOriginal, sourceSignature } from '@/lib/montage-storage';
 
-type LowerTab = 'timeline' | 'scenes';
+type LowerTab = 'timeline' | 'scenes' | 'montage';
 
 export default function KinoScopeStudioPage() {
   const [settings, setSettings] = useState<AnalysisSettings>(
@@ -257,7 +260,8 @@ export default function KinoScopeStudioPage() {
       // Try silent reconnect if permission is already granted
       const silentFile = await restoreFileFromSavedHandle(activeVideoKey, false);
       if (cancelled) return;
-      if (silentFile) {
+      if (silentFile && activeVideo && await matchesOriginal(activeVideo,silentFile)) {
+        const signature = await sourceSignature(silentFile);
         const localUrl = URL.createObjectURL(silentFile);
         const meta = await probeLocalVideoMetadata(silentFile);
         if (cancelled) {
@@ -270,6 +274,8 @@ export default function KinoScopeStudioPage() {
               ? {
                   ...v,
                   localObjectUrl: localUrl,
+                  localFile: silentFile,
+                  sourceSignature: signature,
                   durationSeconds: meta.durationSeconds || v.durationSeconds,
                   aspectRatio: meta.aspectRatio || v.aspectRatio,
                 }
@@ -284,7 +290,7 @@ export default function KinoScopeStudioPage() {
     return () => {
       cancelled = true;
     };
-  }, [activeVideoKey, activeVideoHasLocal]);
+  }, [activeVideoKey, activeVideoHasLocal, activeVideo]);
 
   const handleSettingsChange = (next: AnalysisSettings) => {
     setSettings(next);
@@ -452,6 +458,12 @@ export default function KinoScopeStudioPage() {
   };
 
   const handleAttachLocalVideoFile = async (videoId: string, file: File) => {
+    const original = videos.find(v=>v.id===videoId);
+    if (!original || !await matchesOriginal(original,file)) {
+      setErrorBanner('El archivo no coincide con el vídeo analizado. Selecciona el original.');
+      return;
+    }
+    const signature = await sourceSignature(file);
     const localUrl = URL.createObjectURL(file);
     const meta = await probeLocalVideoMetadata(file);
 
@@ -461,6 +473,8 @@ export default function KinoScopeStudioPage() {
           ? {
               ...v,
               localObjectUrl: localUrl,
+              localFile: file,
+              sourceSignature: signature,
               durationSeconds: meta.durationSeconds || v.durationSeconds,
               aspectRatio: meta.aspectRatio || v.aspectRatio,
             }
@@ -923,6 +937,7 @@ export default function KinoScopeStudioPage() {
     }
 
     await deleteLocalVideoHandle(video.id);
+    await deleteDraft(video.id).catch(() => undefined);
 
     const remaining = videos.filter((v) => v.id !== video.id);
     const purged = purgeVideoDataFromState({
@@ -1229,6 +1244,13 @@ export default function KinoScopeStudioPage() {
               disabled={isAnalyzing}
             />
 
+            <MontageProvider
+              key={activeVideo.id + (activeVideo.localObjectUrl || '')}
+              video={activeVideo}
+              onOpen={() => setLowerTab('montage')}
+              visible={lowerTab === 'montage'}
+              seekNonce={seekRequest?.nonce}
+            >
             {/* Primary screening room grid: Monitor + Critique Chat */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
               <div
@@ -1238,6 +1260,7 @@ export default function KinoScopeStudioPage() {
                     : 'lg:col-span-7 space-y-4'
                 }
               >
+                <MontageMonitor>
                 <CinemaMonitor
                   key={activeVideo.id}
                   video={activeVideo}
@@ -1259,6 +1282,7 @@ export default function KinoScopeStudioPage() {
                   onGenerateBreakdown={handleGenerateBreakdown}
                   disableGlobalShortcuts={isUploadModalOpen}
                 />
+                </MontageMonitor>
               </div>
 
               <div
@@ -1319,7 +1343,7 @@ export default function KinoScopeStudioPage() {
               <div
                 role="tablist"
                 aria-label="Herramientas de estructura"
-                className="inline-flex items-center gap-1 rounded-xl border border-white/10 bg-[#13151b] p-1"
+                className="inline-flex flex-wrap items-center gap-1 rounded-xl border border-white/10 bg-[#13151b] p-1"
               >
                 <button
                   type="button"
@@ -1352,9 +1376,16 @@ export default function KinoScopeStudioPage() {
                     {scenes.length > 0 ? ` (${scenes.length})` : ''}
                   </span>
                 </button>
+                <button
+                  type="button" role="tab" aria-selected={lowerTab === 'montage'}
+                  onClick={() => setLowerTab('montage')}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium ${lowerTab === 'montage' ? 'bg-amber-400/15 text-amber-200' : 'text-zinc-400 hover:text-zinc-200'}`}
+                >
+                  <Scissors className="w-3.5 h-3.5" /> Montaje
+                </button>
               </div>
 
-              {lowerTab === 'timeline' ? (
+              {lowerTab === 'montage' ? <MontagePanel /> : lowerTab === 'timeline' ? (
                 <VideoTimeline
                   key={activeVideo.id}
                   video={activeVideo}
@@ -1388,6 +1419,7 @@ export default function KinoScopeStudioPage() {
                 />
               )}
             </div>
+            </MontageProvider>
           </>
         )}
       </main>
